@@ -132,3 +132,71 @@ export function recordRecentTrack(
   const filtered = recentIds.filter((id) => id !== trackId);
   return [trackId, ...filtered].slice(0, Math.max(1, limit));
 }
+
+export const AUDIO_FILE_INPUT_ACCEPT =
+  '.mp3,.wav,.m4a,.aac,.flac,.ogg,.opus,.weba,.aiff,.caf,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/aac,audio/wav,audio/x-wav,audio/flac,audio/ogg,audio/*';
+
+const AUDIO_EXTENSION_RE =
+  /\.(mp3|wav|ogg|flac|m4a|aac|opus|weba|webm|mpeg|mpga|aif|aiff|caf)$/i;
+
+export function isSupportedAudioFile(file: {
+  name: string;
+  type?: string;
+}): boolean {
+  const type = (file.type ?? '').toLowerCase();
+  if (type.startsWith('audio/')) return true;
+  // iPadOS / iOS Files app sometimes reports empty MIME, octet-stream, or video/mp4 for .m4a
+  return AUDIO_EXTENSION_RE.test(file.name.trim());
+}
+
+export function inferAudioMimeType(file: {
+  name: string;
+  type?: string;
+}): string {
+  const rawType = (file.type ?? '').trim();
+  if (rawType.startsWith('audio/')) return rawType;
+  const ext = file.name.trim().split('.').pop()?.toLowerCase();
+  switch (ext) {
+    case 'mp3':
+    case 'mpeg':
+    case 'mpga':
+      return 'audio/mpeg';
+    case 'm4a':
+    case 'aac':
+      return 'audio/mp4';
+    case 'wav':
+      return 'audio/wav';
+    case 'flac':
+      return 'audio/flac';
+    case 'ogg':
+    case 'opus':
+      return 'audio/ogg';
+    case 'weba':
+    case 'webm':
+      return 'audio/webm';
+    case 'aif':
+    case 'aiff':
+      return 'audio/aiff';
+    default:
+      return rawType || 'audio/mpeg';
+  }
+}
+
+/**
+ * 0.05s silent PCM WAV data URI used to synchronously unlock HTMLAudioElement
+ * within a user-gesture call stack on strict mobile browsers (iOS Safari)
+ * before async IndexedDB reads complete.
+ */
+export const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQQAAAAAAAAA';
+
+export function isEqFlat(gains: readonly number[]): boolean {
+  return gains.every((g) => Math.abs(g) < 0.05);
+}
+
+export function filterValidTrackIds(
+  ids: readonly string[],
+  validTrackIds: ReadonlySet<string>
+): string[] {
+  return ids.filter((id) => validTrackIds.has(id));
+}

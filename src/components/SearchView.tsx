@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Heart, Plus, Search, X } from 'lucide-react';
+import { ArrowLeft, Heart, Plus, Search, Upload, X } from 'lucide-react';
 import type { Playlist, Track } from '../types/music';
 import { filterTracks, formatTime } from '../utils/playerLogic';
 import { TrackArtwork } from './TrackArtwork';
@@ -14,6 +14,7 @@ interface SearchViewProps {
   onToggleFavorite: (trackId: string) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
   onOpenLibraryCollection: (collectionId: string) => void;
+  onTriggerImport: () => void;
 }
 
 interface BrowseCategory {
@@ -23,6 +24,15 @@ interface BrowseCategory {
   accentClass: string;
   coverUrl: string | null;
 }
+
+const CATEGORY_ACCENTS = [
+  'from-[#1B2B3A] to-[#0D131C]',
+  'from-[#1F2532] to-[#0E1118]',
+  'from-[#17282E] to-[#0B1216]',
+  'from-[#1A202C] to-[#0B0E14]',
+  'from-[#23202E] to-[#0F0E15]',
+  'from-[#132535] to-[#090F17]',
+];
 
 export const SearchView: React.FC<SearchViewProps> = ({
   tracks,
@@ -34,58 +44,28 @@ export const SearchView: React.FC<SearchViewProps> = ({
   onToggleFavorite,
   onAddToPlaylist,
   onOpenLibraryCollection,
+  onTriggerImport,
 }) => {
   const [query, setQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<BrowseCategory | null>(null);
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<string | null>(null);
 
-  const categories: BrowseCategory[] = useMemo(
-    () => [
-      {
-        id: 'ambient',
-        label: 'Ambient',
-        query: 'Ambient',
-        accentClass: 'from-[#1B2B3A] to-[#0D131C]',
-        coverUrl: tracks[0]?.coverUrl ?? null,
-      },
-      {
-        id: 'electronic',
-        label: 'Electronic',
-        query: 'Electronic',
-        accentClass: 'from-[#1F2532] to-[#0E1118]',
-        coverUrl: tracks[1]?.coverUrl ?? null,
-      },
-      {
-        id: 'minimal',
-        label: 'Minimal',
-        query: 'Minimal',
-        accentClass: 'from-[#17282E] to-[#0B1216]',
-        coverUrl: tracks[2]?.coverUrl ?? null,
-      },
-      {
-        id: 'deep-focus',
-        label: 'Deep Focus',
-        query: 'Deep Focus',
-        accentClass: 'from-[#1A202C] to-[#0B0E14]',
-        coverUrl: tracks[3]?.coverUrl ?? null,
-      },
-      {
-        id: 'idm',
-        label: 'IDM',
-        query: 'IDM',
-        accentClass: 'from-[#23202E] to-[#0F0E15]',
-        coverUrl: tracks[4]?.coverUrl ?? null,
-      },
-      {
-        id: 'space',
-        label: 'Space Ambient',
-        query: 'Space Ambient',
-        accentClass: 'from-[#132535] to-[#090F17]',
-        coverUrl: tracks[5]?.coverUrl ?? null,
-      },
-    ],
-    [tracks]
-  );
+  const categories: BrowseCategory[] = useMemo(() => {
+    const byGenre = new Map<string, Track>();
+    for (const track of tracks) {
+      const label = track.genre.trim() || 'Local Audio';
+      if (!byGenre.has(label)) {
+        byGenre.set(label, track);
+      }
+    }
+    return Array.from(byGenre.entries()).map(([label, sample], index) => ({
+      id: `genre-${index}-${label.toLowerCase()}`,
+      label,
+      query: label,
+      accentClass: CATEGORY_ACCENTS[index % CATEGORY_ACCENTS.length],
+      coverUrl: sample.coverUrl,
+    }));
+  }, [tracks]);
 
   const effectiveQuery = activeCategory ? activeCategory.query : query;
   const isSearching = effectiveQuery.trim().length > 0;
@@ -145,36 +125,62 @@ export const SearchView: React.FC<SearchViewProps> = ({
       </section>
 
       {!isSearching ? (
-        /* Spotify Browse Categories Grid */
+        /* Browse Categories Grid */
         <section aria-label="Browse All">
           <h2 className="font-display text-base sm:text-lg font-semibold text-slate-200">
             Browse all
           </h2>
 
-          <div className="mt-4 grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-4">
-            {categories.map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setActiveCategory(cat)}
-                className={`group relative flex h-28 sm:h-32 overflow-hidden rounded-xl border border-white/[0.09] bg-gradient-to-br ${cat.accentClass} p-4 text-left transition-transform duration-150 hover:scale-[1.01] hover:border-[#38BDF8]/40 focus-visible:outline-2 focus-visible:outline-[#38BDF8]`}
+          {categories.length === 0 ? (
+            <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-white/[0.09] bg-[#0E1016]/72 px-6 py-12 text-center backdrop-blur-xl">
+              <p className="text-sm font-medium text-slate-200">
+                No audio tracks to search yet
+              </p>
+              <p className="mt-1 max-w-sm text-xs text-slate-400">
+                Import MP3, WAV, FLAC, or M4A files to browse and search your offline library.
+              </p>
+              <label
+                htmlFor="aether-audio-file-input"
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onTriggerImport();
+                  }
+                }}
+                className="mt-5 inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg bg-[#38BDF8] px-4 py-2 text-xs font-semibold text-[#090A0D] transition-colors hover:bg-[#7DD3FC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
               >
-                <span className="relative z-10 font-display text-base sm:text-lg font-semibold text-slate-100">
-                  {cat.label}
-                </span>
+                <Upload className="h-4 w-4" aria-hidden="true" />
+                <span>Import Audio</span>
+              </label>
+            </div>
+          ) : (
+            <div className="mt-4 grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-4">
+              {categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setActiveCategory(cat)}
+                  className={`group relative flex h-28 sm:h-32 overflow-hidden rounded-xl border border-white/[0.09] bg-gradient-to-br ${cat.accentClass} p-4 text-left transition-transform duration-150 hover:scale-[1.01] hover:border-[#38BDF8]/40 focus-visible:outline-2 focus-visible:outline-[#38BDF8]`}
+                >
+                  <span className="relative z-10 font-display text-base sm:text-lg font-semibold text-slate-100">
+                    {cat.label}
+                  </span>
 
-                {cat.coverUrl && (
-                  <img
-                    src={cat.coverUrl}
-                    alt=""
-                    aria-hidden="true"
-                    referrerPolicy="no-referrer"
-                    className="pointer-events-none absolute -bottom-3 -right-3 h-20 w-20 rotate-[18deg] rounded-lg object-cover opacity-80 shadow-lg transition-transform duration-200 group-hover:rotate-[12deg] group-hover:scale-105"
-                  />
-                )}
-              </button>
-            ))}
-          </div>
+                  {cat.coverUrl && (
+                    <img
+                      src={cat.coverUrl}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className="pointer-events-none absolute -bottom-3 -right-3 h-20 w-20 rotate-[18deg] rounded-lg object-cover opacity-80 shadow-lg transition-transform duration-200 group-hover:rotate-[12deg] group-hover:scale-105"
+                    />
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       ) : (
         /* Search Results */

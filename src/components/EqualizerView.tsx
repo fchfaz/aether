@@ -47,7 +47,7 @@ export const EqualizerView: React.FC<EqualizerViewProps> = ({
             Acoustic Equalizer
           </h2>
           <p className="mt-1 text-xs text-slate-400">
-            5-band Web Audio filter bank shaping both spatial synthesis and local files.
+            5-band Web Audio filter bank for shaping local audio playback.
           </p>
         </div>
 

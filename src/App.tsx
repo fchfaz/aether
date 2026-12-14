@@ -13,7 +13,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { SearchView } from './components/SearchView';
 import { SpotifyPlayerBar } from './components/SpotifyPlayerBar';
 import { TrackArtwork } from './components/TrackArtwork';
-import { CURATED_TRACKS, EQ_PRESETS } from './data/catalog';
+import { EQ_PRESETS } from './data/catalog';
 import { AetherAudioEngine } from './services/audioEngine';
 import {
   deleteLocalTrack,
@@ -29,38 +29,44 @@ import type {
   Track,
 } from './types/music';
 import {
+  AUDIO_FILE_INPUT_ACCEPT,
   addTrackToPlaylist,
   clampEqGain,
   createPlaylistEntry,
+  filterValidTrackIds,
   getNextTrackIndex,
   getPrevTrackIndex,
+  inferAudioMimeType,
+  isSupportedAudioFile,
   recordRecentTrack,
   removeTrackFromPlaylist,
 } from './utils/playerLogic';
-
-const DEFAULT_PLAYLISTS: Playlist[] = [
-  createPlaylistEntry(
-    'Deep Orbit',
-    ['aether-monolith-echo', 'aether-lunar-resonance', 'aether-orbital-dawn'],
-    'pl-deep-orbit',
-    1700000000000
-  ),
-];
 
 function readAudioDuration(blob: Blob): Promise<number> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(blob);
     const probe = new Audio();
     probe.preload = 'metadata';
+    let settled = false;
+
+    const finish = (seconds: number) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timerId);
+      probe.onloadedmetadata = null;
+      probe.onerror = null;
+      probe.removeAttribute('src');
+      URL.revokeObjectURL(url);
+      resolve(Math.max(1, seconds));
+    };
+
+    const timerId = window.setTimeout(() => finish(180), 1200);
+
     probe.onloadedmetadata = () => {
       const dur = Number.isFinite(probe.duration) ? Math.round(probe.duration) : 180;
-      URL.revokeObjectURL(url);
-      resolve(Math.max(1, dur));
+      finish(dur);
     };
-    probe.onerror = () => {
-      URL.revokeObjectURL(url);
-      resolve(180);
-    };
+    probe.onerror = () => finish(180);
     probe.src = url;
   });
 }
@@ -77,21 +83,17 @@ export default function App() {
   const [activeView, setActiveView] = useState<AppView>('home');
   const [previousView, setPreviousView] = useState<AppView>('home');
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
-  const [currentTrackId, setCurrentTrackId] = useState<string>(CURATED_TRACKS[0].id);
-  const [recentTrackIds, setRecentTrackIds] = useState<string[]>(() =>
-    CURATED_TRACKS.map((t) => t.id)
-  );
+  const [currentTrackId, setCurrentTrackId] = useState<string | null>(null);
+  const [recentTrackIds, setRecentTrackIds] = useState<string[]>([]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(CURATED_TRACKS[0].duration);
+  const [duration, setDuration] = useState(0);
 
   const [shuffle, setShuffle] = useState(false);
   const [repeat, setRepeat] = useState<RepeatMode>('all');
 
-  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(
-    () => new Set(['aether-monolith-echo'])
-  );
-  const [playlists, setPlaylists] = useState<Playlist[]>(DEFAULT_PLAYLISTS);
+  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => new Set());
+  const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [selectedCollectionId, setSelectedCollectionId] = useState<string | null>(null);
 
   const [eqGains, setEqGains] = useState<[number, number, number, number, number]>([
@@ -101,10 +103,7 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
-  const allTracks = useMemo(
-    () => [...localTracks, ...CURATED_TRACKS],
-    [localTracks]
-  );
+  const allTracks = localTracks;
 
   const currentTrack = useMemo(
     () => allTracks.find((t) => t.id === currentTrackId) ?? allTracks[0] ?? null,
@@ -214,6 +213,18 @@ export default function App() {
         if (!mounted) return;
         handleNext();
       },
+      onPlayStateChange: (playing) => {
+        if (!mounted) return;
+        setIsPlaying(playing);
+      },
+      onNextTrack: () => {
+        if (!mounted) return;
+        handleNext();
+      },
+      onPrevTrack: () => {
+        if (!mounted) return;
+        handlePrev();
+      },
     });
 
     const bootstrap = async () => {
@@ -224,22 +235,34 @@ export default function App() {
 
       if (!mounted) return;
 
+      const loadedTracks = storedLocals.map((item) => item.track);
+      const validIds = new Set(loadedTracks.map((t) => t.id));
+
       if (storedLocals.length > 0) {
         storedLocals.forEach(({ track, blob }) => {
           engine.registerLocalBlob(track.id, blob);
         });
-        setLocalTracks(storedLocals.map((item) => item.track));
+        setLocalTracks(loadedTracks);
       }
 
       if (prefs.favorites) {
-        setFavoriteIds(new Set(prefs.favorites));
+        setFavoriteIds(new Set(filterValidTrackIds(prefs.favorites, validIds)));
       }
       if (prefs.playlists && prefs.playlists.length > 0) {
-        setPlaylists(prefs.playlists);
+        const cleanedPlaylists = prefs.playlists
+          .map((pl) => ({
+            ...pl,
+            trackIds: filterValidTrackIds(pl.trackIds, validIds),
+          }))
+          .filter((pl) => !(pl.id === 'pl-deep-orbit' && pl.trackIds.length === 0));
+        setPlaylists(cleanedPlaylists);
       }
-      if (prefs.recentTrackIds && prefs.recentTrackIds.length > 0) {
-        setRecentTrackIds(prefs.recentTrackIds);
-      }
+
+      const validRecents = prefs.recentTrackIds
+        ? filterValidTrackIds(prefs.recentTrackIds, validIds)
+        : [];
+      setRecentTrackIds(validRecents);
+
       if (prefs.eqGains && prefs.eqGains.length === 5) {
         setEqGains(prefs.eqGains);
         engine.setAllEqGains(prefs.eqGains);
@@ -249,7 +272,13 @@ export default function App() {
       }
 
       engine.setVolume(0.78);
-      await engine.loadTrack(CURATED_TRACKS[0], false);
+      if (loadedTracks.length > 0 && !engine.hasTrackLoaded()) {
+        const initialTrack =
+          loadedTracks.find((t) => t.id === validRecents[0]) ?? loadedTracks[0];
+        setCurrentTrackId(initialTrack.id);
+        setDuration(initialTrack.duration);
+        await engine.loadTrack(initialTrack, false);
+      }
       setHydrated(true);
     };
 
@@ -259,7 +288,7 @@ export default function App() {
       mounted = false;
       engine.dispose();
     };
-  }, [engine, handleNext]);
+  }, [engine, handleNext, handlePrev]);
 
   // Persist user preferences cleanly
   useEffect(() => {
@@ -280,8 +309,12 @@ export default function App() {
       engine.pause();
       setIsPlaying(false);
     } else {
-      await engine.play();
       setIsPlaying(true);
+      if (!engine.hasTrackLoaded(currentTrack.id)) {
+        await engine.loadTrack(currentTrack, true);
+      } else {
+        await engine.play();
+      }
     }
   }, [currentTrack, engine, isPlaying]);
 
@@ -330,15 +363,26 @@ export default function App() {
     });
   };
 
-  const handleImportFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+  const handleImportFiles = async (files: FileList | File[] | null) => {
+    const pickedFiles = files ? Array.from(files) : [];
+    if (pickedFiles.length === 0) return;
     const imported: Track[] = [];
 
-    for (const file of Array.from(files)) {
-      if (!file.type.startsWith('audio/') && !/\.(mp3|wav|ogg|flac|m4a|aac)$/i.test(file.name)) {
+    for (const file of pickedFiles) {
+      if (!isSupportedAudioFile(file)) {
         continue;
       }
-      const trackDuration = await readAudioDuration(file);
+
+      const mimeType = inferAudioMimeType(file);
+      let standaloneBlob: Blob = file;
+      try {
+        const buffer = await file.arrayBuffer();
+        standaloneBlob = new Blob([buffer], { type: mimeType });
+      } catch {
+        // Fallback to raw File reference if arrayBuffer() is unavailable
+      }
+
+      const trackDuration = await readAudioDuration(standaloneBlob);
       const cleanName = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim();
       const ext = file.name.split('.').pop()?.toUpperCase() || 'AUDIO';
 
@@ -355,8 +399,12 @@ export default function App() {
         audioFormat: ext,
       };
 
-      engine.registerLocalBlob(track.id, file);
-      await saveLocalTrack(track, file);
+      engine.registerLocalBlob(track.id, standaloneBlob);
+      try {
+        await saveLocalTrack(track, standaloneBlob);
+      } catch {
+        // Continue in-memory playback even if IndexedDB storage quota/private mode blocks persistence
+      }
       imported.push(track);
     }
 
@@ -366,17 +414,50 @@ export default function App() {
       setRecentTrackIds((prev) => recordRecentTrack(prev, imported[0].id, 6));
       setDuration(imported[0].duration);
       setCurrentTime(0);
-      await engine.loadTrack(imported[0], true);
       setIsPlaying(true);
+      await engine.loadTrack(imported[0], true);
     }
   };
 
   const handleDeleteLocalTrack = async (trackId: string) => {
-    await deleteLocalTrack(trackId);
+    try {
+      await deleteLocalTrack(trackId);
+    } catch {
+      // Ignore IndexedDB delete error if already missing
+    }
     engine.revokeLocalBlob(trackId);
-    setLocalTracks((prev) => prev.filter((t) => t.id !== trackId));
+    const remaining = localTracks.filter((t) => t.id !== trackId);
+    setLocalTracks(remaining);
+    setRecentTrackIds((prev) => prev.filter((id) => id !== trackId));
+    setFavoriteIds((prev) => {
+      if (!prev.has(trackId)) return prev;
+      const next = new Set(prev);
+      next.delete(trackId);
+      return next;
+    });
+    setPlaylists((prev) =>
+      prev.map((pl) => ({
+        ...pl,
+        trackIds: pl.trackIds.filter((id) => id !== trackId),
+      }))
+    );
+
     if (currentTrackId === trackId) {
-      void playTrackById(CURATED_TRACKS[0].id, false);
+      if (remaining.length > 0) {
+        const nextTrack = remaining[0];
+        setCurrentTrackId(nextTrack.id);
+        setCurrentTime(0);
+        setDuration(nextTrack.duration);
+        setIsPlaying(false);
+        await engine.loadTrack(nextTrack, false);
+      } else {
+        engine.unloadTrack();
+        setCurrentTrackId(null);
+        setCurrentTime(0);
+        setDuration(0);
+        setIsPlaying(false);
+        setIsFullscreen(false);
+      }
     }
   };
 
@@ -458,15 +539,19 @@ export default function App() {
       )}
 
       <input
+        id="aether-audio-file-input"
         ref={fileInputRef}
         type="file"
-        accept="audio/*"
+        accept={AUDIO_FILE_INPUT_ACCEPT}
         multiple
-        className="hidden"
+        className="sr-only"
         aria-label="Import local audio files"
         onChange={(e) => {
-          void handleImportFiles(e.target.files);
+          const picked = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
+          if (picked.length > 0) {
+            void handleImportFiles(picked);
+          }
         }}
       />
 
@@ -554,6 +639,7 @@ export default function App() {
                     onAddToPlaylist={(plId, trkId) =>
                       setPlaylists((prev) => addTrackToPlaylist(prev, plId, trkId))
                     }
+                    onTriggerImport={() => fileInputRef.current?.click()}
                   />
                 )}
 
@@ -573,6 +659,7 @@ export default function App() {
                       setSelectedCollectionId(colId);
                       setActiveView('library');
                     }}
+                    onTriggerImport={() => fileInputRef.current?.click()}
                   />
                 )}
 

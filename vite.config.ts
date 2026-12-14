@@ -17,7 +17,7 @@ export default defineConfig(() => {
           id: '/',
           name: 'Aether — Offline-First Music Player',
           short_name: 'Aether',
-          description: 'Minimalistic futuristic offline-first PWA music player with spatial synthesis, real-time acoustic visualization, and 5-band equalizer.',
+          description: 'Minimalistic futuristic offline-first PWA music player with local audio library and 5-band equalizer.',
           theme_color: '#090A0D',
           background_color: '#090A0D',
           display: 'standalone',

@@ -31,7 +31,7 @@ interface LibraryViewProps {
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
   onRemoveFromPlaylist: (playlistId: string, trackId: string) => void;
   onDeleteLocalTrack: (trackId: string) => void;
-  onImportFiles: (files: FileList | null) => void;
+  onImportFiles: (files: FileList | File[] | null) => void;
   onTriggerImport: () => void;
 }
 
@@ -145,14 +145,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
           <div className="flex items-center gap-2">
             {isLocal && (
-              <button
-                type="button"
-                onClick={onTriggerImport}
-                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-white/12 bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.09]"
+              <label
+                htmlFor="aether-audio-file-input"
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onTriggerImport();
+                  }
+                }}
+                className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-white/12 bg-white/[0.05] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-white/[0.09] focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
               >
                 <Upload className="h-3.5 w-3.5 text-[#38BDF8]" aria-hidden="true" />
                 <span>Add Local Audio</span>
-              </button>
+              </label>
             )}
 
             {detailTracks.length > 0 && (
@@ -333,14 +340,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <span>Create Playlist</span>
           </button>
 
-          <button
-            type="button"
-            onClick={onTriggerImport}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#38BDF8]/40 hover:bg-white/[0.08] whitespace-nowrap shrink-0"
+          <label
+            htmlFor="aether-audio-file-input"
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onTriggerImport();
+              }
+            }}
+            className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-[#38BDF8]/40 hover:bg-white/[0.08] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#38BDF8]"
           >
             <Upload className="h-3.5 w-3.5 text-[#38BDF8]" aria-hidden="true" />
             <span>Import Audio</span>
-          </button>
+          </label>
         </div>
       </div>
 

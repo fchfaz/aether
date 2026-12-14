@@ -41,10 +41,12 @@ function openDB(): Promise<IDBDatabase> {
 }
 
 export async function saveLocalTrack(track: Track, blob: Blob): Promise<void> {
+  const mimeType = blob.type || 'audio/mpeg';
+  const data = await blob.arrayBuffer();
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_TRACKS, 'readwrite');
-    tx.objectStore(STORE_TRACKS).put({ id: track.id, track, blob });
+    tx.objectStore(STORE_TRACKS).put({ id: track.id, track, data, mimeType });
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -57,8 +59,25 @@ export async function getAllLocalTracks(): Promise<StoredLocalTrack[]> {
       const tx = db.transaction(STORE_TRACKS, 'readonly');
       const req = tx.objectStore(STORE_TRACKS).getAll();
       req.onsuccess = () => {
-        const items = (req.result || []) as Array<{ id: string; track: Track; blob: Blob }>;
-        resolve(items.map((item) => ({ track: item.track, blob: item.blob })));
+        const items = (req.result || []) as Array<{
+          id: string;
+          track: Track;
+          blob?: Blob;
+          data?: ArrayBuffer;
+          mimeType?: string;
+        }>;
+        const resolved: StoredLocalTrack[] = [];
+        for (const item of items) {
+          if (item.data instanceof ArrayBuffer) {
+            resolved.push({
+              track: item.track,
+              blob: new Blob([item.data], { type: item.mimeType || 'audio/mpeg' }),
+            });
+          } else if (item.blob) {
+            resolved.push({ track: item.track, blob: item.blob });
+          }
+        }
+        resolve(resolved);
       };
       req.onerror = () => reject(req.error);
     });

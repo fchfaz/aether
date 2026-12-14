@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  AUDIO_FILE_INPUT_ACCEPT,
+  SILENT_WAV_DATA_URI,
   addTrackToPlaylist,
   clampEqGain,
   createPlaylistEntry,
   filterTracks,
+  filterValidTrackIds,
   formatTime,
   getNextTrackIndex,
   getPrevTrackIndex,
+  inferAudioMimeType,
+  isEqFlat,
+  isSupportedAudioFile,
   recordRecentTrack,
   removeTrackFromPlaylist,
 } from './playerLogic';
@@ -16,27 +22,27 @@ import type { Playlist, Track } from '../types/music';
 const sampleTracks: Track[] = [
   {
     id: 't1',
-    title: 'Monolith Echo',
-    artist: 'Kaelen Voss',
-    album: 'Quiet Structures',
+    title: 'Night Drive',
+    artist: 'Local Archive',
+    album: 'Device Storage',
     genre: 'Ambient',
     year: 2026,
     duration: 210,
     coverUrl: null,
-    sourceType: 'synth',
-    audioFormat: 'Spatial Synth',
+    sourceType: 'local',
+    audioFormat: 'MP3',
   },
   {
     id: 't2',
     title: 'Lunar Resonance',
-    artist: 'Sora Takahashi',
-    album: 'Basalt Studies',
+    artist: 'Local Archive',
+    album: 'Device Storage',
     genre: 'Minimal',
     year: 2026,
     duration: 185,
     coverUrl: null,
-    sourceType: 'synth',
-    audioFormat: 'Spatial Synth',
+    sourceType: 'local',
+    audioFormat: 'WAV',
   },
   {
     id: 't3',
@@ -102,7 +108,15 @@ test('filterTracks filters by query, favorites, and local source', () => {
   );
   assert.deepEqual(
     filterTracks(sampleTracks, '', 'local', favorites).map((t) => t.id),
-    ['t3']
+    ['t1', 't2', 't3']
+  );
+});
+
+test('filterValidTrackIds removes stale or deleted track IDs', () => {
+  const valid = new Set(['local-1', 'local-2']);
+  assert.deepEqual(
+    filterValidTrackIds(['aether-monolith-echo', 'local-1', 'deleted', 'local-2'], valid),
+    ['local-1', 'local-2']
   );
 });
 
@@ -129,4 +143,33 @@ test('recordRecentTrack prepends track, deduplicates, and caps length', () => {
   const initial = ['t1', 't2', 't3'];
   assert.deepEqual(recordRecentTrack(initial, 't2', 6), ['t2', 't1', 't3']);
   assert.deepEqual(recordRecentTrack(['t1', 't2', 't3'], 't4', 3), ['t4', 't1', 't2']);
+});
+
+test('isEqFlat detects flat vs customized EQ bands', () => {
+  assert.equal(isEqFlat([0, 0, 0, 0, 0]), true);
+  assert.equal(isEqFlat([0, 0, 0.01, 0, 0]), true);
+  assert.equal(isEqFlat([3.5, 0, 0, 0, 0]), false);
+});
+
+test('SILENT_WAV_DATA_URI decodes to valid RIFF WAVE header', () => {
+  const base64 = SILENT_WAV_DATA_URI.replace('data:audio/wav;base64,', '');
+  const bytes = Buffer.from(base64, 'base64');
+  assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
+});
+
+test('isSupportedAudioFile accepts iPadOS MP3s with empty or generic MIME types', () => {
+  assert.equal(isSupportedAudioFile({ name: 'track.mp3', type: '' }), true);
+  assert.equal(isSupportedAudioFile({ name: 'SONG.MP3', type: 'application/octet-stream' }), true);
+  assert.equal(isSupportedAudioFile({ name: 'voice.m4a', type: 'video/mp4' }), true);
+  assert.equal(isSupportedAudioFile({ name: 'audio-no-ext', type: 'audio/mpeg' }), true);
+  assert.equal(isSupportedAudioFile({ name: 'notes.pdf', type: 'application/pdf' }), false);
+  assert.equal(AUDIO_FILE_INPUT_ACCEPT.includes('.mp3'), true);
+  assert.equal(AUDIO_FILE_INPUT_ACCEPT.includes('audio/mpeg'), true);
+});
+
+test('inferAudioMimeType resolves fallback MIME types for iPadOS files', () => {
+  assert.equal(inferAudioMimeType({ name: 'demo.mp3', type: '' }), 'audio/mpeg');
+  assert.equal(inferAudioMimeType({ name: 'demo.m4a', type: 'video/mp4' }), 'audio/mp4');
+  assert.equal(inferAudioMimeType({ name: 'demo.wav', type: 'audio/wav' }), 'audio/wav');
 });

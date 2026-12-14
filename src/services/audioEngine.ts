@@ -1,41 +1,108 @@
 import { DEFAULT_EQ_BANDS } from '../data/catalog';
-import type { SynthProfile, Track } from '../types/music';
+import type { Track } from '../types/music';
+import { SILENT_WAV_DATA_URI, isEqFlat } from '../utils/playerLogic';
 
-function midiToHz(rootHz: number, semitones: number): number {
-  return rootHz * Math.pow(2, semitones / 12);
+export interface AudioEngineCallbacks {
+  onTimeUpdate?: (time: number, duration: number) => void;
+  onEnded?: () => void;
+  onPlayStateChange?: (isPlaying: boolean) => void;
+  onNextTrack?: () => void;
+  onPrevTrack?: () => void;
 }
 
 export class AetherAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
-  private analyser: AnalyserNode | null = null;
   private eqFilters: BiquadFilterNode[] = [];
 
-  private audioEl: HTMLAudioElement | null = null;
+  // Native <audio> element (never hijacked by createMediaElementSource)
+  // Ensures uninterrupted background/home-screen/lock-screen playback on mobile & desktop
+  private directAudioEl: HTMLAudioElement | null = null;
+  // EQ-routed <audio> element used only when custom EQ bands are non-flat
+  private eqAudioEl: HTMLAudioElement | null = null;
   private mediaSource: MediaElementAudioSourceNode | null = null;
+
+  private usingEqGraph = false;
+  private eqSuspendedInBackground = false;
+  private audioUnlocked = false;
+  private internalTransition = false;
+  private suppressedPauses = new WeakMap<HTMLAudioElement, number>();
+  private disposed = false;
+
   private objectUrls = new Map<string, string>();
+  private currentMediaUrl: string | null = null;
+  private loadToken = 0;
 
   private currentTrack: Track | null = null;
   private isPlaying = false;
-  private synthElapsed = 0;
-  private lastTickMs = 0;
-  private synthStepIndex = 0;
-  private synthTimer: number | null = null;
-  private progressTimer: number | null = null;
+  private lastPositionSyncMs = 0;
 
   private volume = 0.78;
-  private muted = false;
   private eqGains: number[] = DEFAULT_EQ_BANDS.map((b) => b.gain);
 
   private onTimeUpdate?: (time: number, duration: number) => void;
   private onEnded?: () => void;
+  private onPlayStateChange?: (isPlaying: boolean) => void;
+  private onNextTrack?: () => void;
+  private onPrevTrack?: () => void;
 
-  public setCallbacks(callbacks: {
-    onTimeUpdate?: (time: number, duration: number) => void;
-    onEnded?: () => void;
-  }): void {
+  private visibilityListenerAttached = false;
+  private mediaSessionHandlersAttached = false;
+
+  private handleVisibilityChange = (): void => {
+    if (typeof document === 'undefined' || this.disposed) return;
+
+    if (document.hidden) {
+      if (!this.isPlaying) return;
+      if (this.usingEqGraph && this.ctx && this.ctx.state !== 'running') {
+        void this.ctx.resume().catch(() => {});
+        window.setTimeout(() => {
+          if (
+            !this.disposed &&
+            this.isPlaying &&
+            this.usingEqGraph &&
+            this.ctx &&
+            this.ctx.state !== 'running' &&
+            document.hidden
+          ) {
+            this.eqSuspendedInBackground = true;
+            void this.switchAudioRoute(false);
+          }
+        }, 180);
+      }
+      this.updateMediaSessionPlaybackState('playing');
+      this.updateMediaSessionPosition(true);
+    } else {
+      if (this.isPlaying && this.eqSuspendedInBackground && !isEqFlat(this.eqGains)) {
+        this.eqSuspendedInBackground = false;
+        void this.switchAudioRoute(true);
+      } else if (this.isPlaying && this.usingEqGraph && this.ctx?.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+    }
+  };
+
+  public setCallbacks(callbacks: AudioEngineCallbacks): void {
+    this.disposed = false;
     this.onTimeUpdate = callbacks.onTimeUpdate;
     this.onEnded = callbacks.onEnded;
+    this.onPlayStateChange = callbacks.onPlayStateChange;
+    this.onNextTrack = callbacks.onNextTrack;
+    this.onPrevTrack = callbacks.onPrevTrack;
+
+    this.attachVisibilityListener();
+    this.ensureMediaSessionHandlers();
+  }
+
+  private attachVisibilityListener(): void {
+    if (typeof document === 'undefined' || this.visibilityListenerAttached) return;
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
+    this.visibilityListenerAttached = true;
+  }
+
+  public hasTrackLoaded(trackId?: string): boolean {
+    if (!this.currentTrack) return false;
+    return trackId ? this.currentTrack.id === trackId : true;
   }
 
   public registerLocalBlob(trackId: string, blob: Blob): string {
@@ -54,7 +121,108 @@ export class AetherAudioEngine {
     }
   }
 
-  private ensureAudioGraph(): void {
+  private configureAudioElement(el: HTMLAudioElement, isEqEl: boolean): void {
+    el.preload = 'auto';
+    el.setAttribute('playsinline', '');
+    el.setAttribute('webkit-playsinline', '');
+    if (!isEqEl) {
+      el.volume = this.volume;
+    }
+
+    el.addEventListener('loadedmetadata', () => {
+      if (this.disposed || this.internalTransition) return;
+      const activeEl = this.getActiveAudioEl();
+      if (activeEl !== el || !this.currentTrack) return;
+      if (Number.isFinite(el.duration) && el.duration > 0) {
+        this.onTimeUpdate?.(el.currentTime, el.duration);
+        this.updateMediaSessionPosition(true);
+      }
+    });
+
+    el.addEventListener('timeupdate', () => {
+      if (this.disposed || this.internalTransition) return;
+      const activeEl = this.getActiveAudioEl();
+      if (activeEl !== el || !this.currentTrack) return;
+
+      const dur =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? el.duration
+          : this.currentTrack.duration;
+      this.onTimeUpdate?.(el.currentTime, dur);
+      this.updateMediaSessionPosition(false);
+    });
+
+    el.addEventListener('ended', () => {
+      if (this.disposed || this.internalTransition) return;
+      const activeEl = this.getActiveAudioEl();
+      if (activeEl !== el || !this.currentTrack) return;
+
+      this.isPlaying = false;
+      this.updateMediaSessionPlaybackState('paused');
+      this.onEnded?.();
+    });
+
+    el.addEventListener('play', () => {
+      if (this.disposed || this.internalTransition) return;
+      if (this.getActiveAudioEl() !== el) return;
+      if (!this.isPlaying) {
+        this.isPlaying = true;
+        this.onPlayStateChange?.(true);
+      }
+      this.updateMediaSessionPlaybackState('playing');
+      this.updateMediaSessionPosition(true);
+    });
+
+    el.addEventListener('pause', () => {
+      const suppressed = this.suppressedPauses.get(el) ?? 0;
+      if (suppressed > 0) {
+        this.suppressedPauses.set(el, suppressed - 1);
+        return;
+      }
+      if (this.disposed || this.internalTransition) return;
+      if (!el.paused) return;
+      if (this.getActiveAudioEl() !== el) return;
+      if (el.ended) return;
+      if (this.isPlaying) {
+        this.isPlaying = false;
+        this.onPlayStateChange?.(false);
+      }
+      this.updateMediaSessionPlaybackState('paused');
+      this.updateMediaSessionPosition(true);
+    });
+  }
+
+  private internalPause(el: HTMLAudioElement | null): void {
+    if (!el || el.paused) return;
+    this.suppressedPauses.set(el, (this.suppressedPauses.get(el) ?? 0) + 1);
+    el.pause();
+  }
+
+  private seekWhenReady(el: HTMLAudioElement, seconds: number): void {
+    if (seconds <= 0) return;
+    if (el.readyState >= 1) {
+      el.currentTime = seconds;
+      return;
+    }
+    const onMeta = () => {
+      el.removeEventListener('loadedmetadata', onMeta);
+      if (!this.disposed && el.src === this.currentMediaUrl) {
+        el.currentTime = seconds;
+      }
+    };
+    el.addEventListener('loadedmetadata', onMeta);
+  }
+
+  private ensureDirectAudio(): HTMLAudioElement | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.directAudioEl) {
+      this.directAudioEl = new Audio();
+      this.configureAudioElement(this.directAudioEl, false);
+    }
+    return this.directAudioEl;
+  }
+
+  private ensureEqAudioGraph(): void {
     if (typeof window === 'undefined') return;
     if (!this.ctx) {
       const AudioCtx =
@@ -64,11 +232,7 @@ export class AetherAudioEngine {
 
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : this.volume;
-
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 128;
-      this.analyser.smoothingTimeConstant = 0.82;
+      this.masterGain.gain.value = this.volume;
 
       this.eqFilters = DEFAULT_EQ_BANDS.map((band, index) => {
         const filter = this.ctx!.createBiquadFilter();
@@ -81,152 +245,320 @@ export class AetherAudioEngine {
         return filter;
       });
 
-      // Chain: eq[0] -> eq[1] -> ... -> masterGain -> analyser -> destination
       for (let i = 0; i < this.eqFilters.length - 1; i++) {
         this.eqFilters[i].connect(this.eqFilters[i + 1]);
       }
       this.eqFilters[this.eqFilters.length - 1].connect(this.masterGain);
-      this.masterGain.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
+      this.masterGain.connect(this.ctx.destination);
+
+      this.ctx.addEventListener('statechange', () => {
+        if (this.disposed || !this.ctx || !this.isPlaying || !this.usingEqGraph) return;
+        if (this.ctx.state !== 'running') {
+          void this.ctx.resume().catch(() => {});
+          if (typeof document !== 'undefined' && document.hidden) {
+            this.eqSuspendedInBackground = true;
+            void this.switchAudioRoute(false);
+          }
+        }
+      });
     }
 
-    if (!this.audioEl) {
-      this.audioEl = new Audio();
-      this.audioEl.crossOrigin = 'anonymous';
-      this.audioEl.preload = 'auto';
-      this.audioEl.addEventListener('timeupdate', () => {
-        if (this.currentTrack?.sourceType === 'local' && this.audioEl) {
-          const dur = Number.isFinite(this.audioEl.duration)
-            ? this.audioEl.duration
-            : this.currentTrack.duration;
-          this.onTimeUpdate?.(this.audioEl.currentTime, dur);
-        }
-      });
-      this.audioEl.addEventListener('ended', () => {
-        if (this.currentTrack?.sourceType === 'local') {
-          this.isPlaying = false;
-          this.onEnded?.();
-        }
-      });
+    if (!this.eqAudioEl) {
+      this.eqAudioEl = new Audio();
+      this.configureAudioElement(this.eqAudioEl, true);
+    }
 
-      if (this.ctx && this.eqFilters.length > 0 && !this.mediaSource) {
-        try {
-          this.mediaSource = this.ctx.createMediaElementSource(this.audioEl);
-          this.mediaSource.connect(this.eqFilters[0]);
-        } catch {
-          // Ignore if already connected
-        }
+    if (this.ctx && this.eqFilters.length > 0 && !this.mediaSource && this.eqAudioEl) {
+      try {
+        this.mediaSource = this.ctx.createMediaElementSource(this.eqAudioEl);
+        this.mediaSource.connect(this.eqFilters[0]);
+      } catch {
+        // Ignore if already connected
       }
     }
   }
 
-  private stopSynthTimers(): void {
-    if (this.synthTimer !== null) {
-      window.clearInterval(this.synthTimer);
-      this.synthTimer = null;
+  private getActiveAudioEl(): HTMLAudioElement | null {
+    return this.usingEqGraph ? this.eqAudioEl : this.directAudioEl;
+  }
+
+  private getCurrentTime(): number {
+    const active = this.getActiveAudioEl();
+    return active ? active.currentTime : 0;
+  }
+
+  private async switchAudioRoute(useEq: boolean): Promise<void> {
+    if (!this.currentMediaUrl || this.usingEqGraph === useEq) {
+      return;
     }
-    if (this.progressTimer !== null) {
-      window.clearInterval(this.progressTimer);
-      this.progressTimer = null;
+
+    const prevEl = this.getActiveAudioEl();
+    const currentPos = prevEl ? prevEl.currentTime : 0;
+    const wasPlaying = this.isPlaying;
+
+    this.internalTransition = true;
+    try {
+      this.internalPause(prevEl);
+
+      if (useEq) {
+        this.ensureEqAudioGraph();
+        if (this.ctx && this.ctx.state === 'suspended') {
+          try {
+            await this.ctx.resume();
+          } catch {
+            // Fall back to direct audio if context cannot resume
+          }
+        }
+        if (!this.eqAudioEl || (this.ctx && this.ctx.state !== 'running')) {
+          this.usingEqGraph = false;
+          const direct = this.ensureDirectAudio();
+          if (direct && wasPlaying) {
+            await direct.play().catch(() => {});
+          }
+          return;
+        }
+        this.usingEqGraph = true;
+        if (this.eqAudioEl.src !== this.currentMediaUrl) {
+          this.eqAudioEl.src = this.currentMediaUrl;
+        }
+        this.seekWhenReady(this.eqAudioEl, currentPos);
+        if (wasPlaying) {
+          await this.eqAudioEl.play();
+        }
+      } else {
+        const direct = this.ensureDirectAudio();
+        this.usingEqGraph = false;
+        if (!direct) return;
+        direct.volume = this.volume;
+        if (direct.src !== this.currentMediaUrl) {
+          direct.src = this.currentMediaUrl;
+        }
+        this.seekWhenReady(direct, currentPos);
+        if (wasPlaying) {
+          await direct.play();
+        }
+      }
+    } catch {
+      // Safety fallback to direct native audio
+      this.usingEqGraph = false;
+      const direct = this.ensureDirectAudio();
+      if (direct && this.currentMediaUrl) {
+        if (direct.src !== this.currentMediaUrl) {
+          direct.src = this.currentMediaUrl;
+        }
+        this.seekWhenReady(direct, currentPos);
+        if (wasPlaying) {
+          await direct.play().catch(() => {});
+        }
+      }
+    } finally {
+      this.internalTransition = false;
+    }
+  }
+
+  private unlockDirectAudioSynchronously(): void {
+    if (this.audioUnlocked) return;
+    const direct = this.ensureDirectAudio();
+    if (!direct) return;
+    try {
+      this.internalTransition = true;
+      direct.src = SILENT_WAV_DATA_URI;
+      const playPromise = direct.play();
+      if (playPromise && typeof playPromise.then === 'function') {
+        playPromise
+          .then(() => {
+            this.audioUnlocked = true;
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Ignore unlock failure in restricted environments
+    } finally {
+      this.internalTransition = false;
     }
   }
 
   public async loadTrack(track: Track, autoPlay: boolean): Promise<void> {
-    this.stopSynthTimers();
-    if (this.audioEl) {
-      this.audioEl.pause();
-      this.audioEl.currentTime = 0;
+    this.disposed = false;
+    const token = ++this.loadToken;
+
+    this.attachVisibilityListener();
+    this.ensureMediaSessionHandlers();
+
+    this.internalTransition = true;
+    if (this.directAudioEl) {
+      this.internalPause(this.directAudioEl);
+      this.directAudioEl.currentTime = 0;
     }
+    if (this.eqAudioEl) {
+      this.internalPause(this.eqAudioEl);
+      this.eqAudioEl.currentTime = 0;
+    }
+    this.internalTransition = false;
 
     this.currentTrack = track;
-    this.synthElapsed = 0;
-    this.synthStepIndex = 0;
+    this.eqSuspendedInBackground = false;
     this.onTimeUpdate?.(0, track.duration);
+    this.updateMediaSession(track);
 
-    if (track.sourceType === 'local') {
-      this.ensureAudioGraph();
-      const url = this.objectUrls.get(track.id);
-      if (this.audioEl && url) {
-        this.audioEl.src = url;
-        this.audioEl.load();
-      }
+    if (autoPlay) {
+      this.unlockDirectAudioSynchronously();
+    }
+
+    const resolvedUrl = this.objectUrls.get(track.id) ?? null;
+
+    if (token !== this.loadToken || this.disposed) {
+      return;
+    }
+
+    this.currentMediaUrl = resolvedUrl;
+
+    if (!resolvedUrl) {
+      this.isPlaying = false;
+      this.onPlayStateChange?.(false);
+      this.updateMediaSessionPlaybackState('none');
+      return;
+    }
+
+    const shouldUseEq =
+      !isEqFlat(this.eqGains) && !(typeof document !== 'undefined' && document.hidden);
+    this.usingEqGraph = shouldUseEq;
+
+    if (shouldUseEq) {
+      this.ensureEqAudioGraph();
+    }
+    const direct = this.ensureDirectAudio();
+    if (direct) {
+      direct.src = resolvedUrl;
+      direct.load();
+    }
+    if (this.eqAudioEl) {
+      this.eqAudioEl.src = resolvedUrl;
+      this.eqAudioEl.load();
     }
 
     if (autoPlay) {
       await this.play();
     } else {
       this.isPlaying = false;
+      this.updateMediaSessionPlaybackState('paused');
+      this.updateMediaSessionPosition(true);
     }
+  }
 
-    this.updateMediaSession(track);
+  public unloadTrack(): void {
+    this.loadToken++;
+    this.isPlaying = false;
+    this.currentTrack = null;
+    this.currentMediaUrl = null;
+    this.eqSuspendedInBackground = false;
+
+    this.internalTransition = true;
+    if (this.directAudioEl) {
+      this.internalPause(this.directAudioEl);
+      this.directAudioEl.removeAttribute('src');
+      this.directAudioEl.load();
+    }
+    if (this.eqAudioEl) {
+      this.internalPause(this.eqAudioEl);
+      this.eqAudioEl.removeAttribute('src');
+      this.eqAudioEl.load();
+    }
+    this.internalTransition = false;
+
+    this.updateMediaSession(null);
+    this.updateMediaSessionPlaybackState('none');
   }
 
   public async play(): Promise<void> {
-    if (!this.currentTrack) return;
-    this.ensureAudioGraph();
-    if (this.ctx && this.ctx.state === 'suspended') {
-      try {
-        await this.ctx.resume();
-      } catch {
-        // Autoplay or headless audio context restriction
+    if (!this.currentTrack || !this.currentMediaUrl || this.disposed) return;
+
+    const shouldUseEq =
+      !isEqFlat(this.eqGains) && !(typeof document !== 'undefined' && document.hidden);
+    this.usingEqGraph = shouldUseEq;
+
+    if (this.usingEqGraph) {
+      this.ensureEqAudioGraph();
+      if (this.ctx && this.ctx.state === 'suspended') {
+        try {
+          await this.ctx.resume();
+        } catch {
+          // Fall back if resume blocked
+        }
+      }
+      if (this.eqAudioEl) {
+        if (this.eqAudioEl.src !== this.currentMediaUrl) {
+          this.eqAudioEl.src = this.currentMediaUrl;
+          this.eqAudioEl.load();
+        }
+        try {
+          this.isPlaying = true;
+          await this.eqAudioEl.play();
+          this.audioUnlocked = true;
+          this.updateMediaSessionPlaybackState('playing');
+          this.updateMediaSessionPosition(true);
+          return;
+        } catch {
+          // Fall back to direct audio element
+          this.usingEqGraph = false;
+        }
       }
     }
 
-    this.isPlaying = true;
-    if (this.currentTrack.sourceType === 'local') {
-      if (this.audioEl) {
-        try {
-          await this.audioEl.play();
-        } catch {
-          // Ignore play interruption
-        }
+    const direct = this.ensureDirectAudio();
+    if (direct) {
+      direct.volume = this.volume;
+      if (direct.src !== this.currentMediaUrl) {
+        direct.src = this.currentMediaUrl;
+        direct.load();
       }
-    } else {
-      this.startSynthLoop();
+      try {
+        this.isPlaying = true;
+        await direct.play();
+        this.audioUnlocked = true;
+      } catch {
+        this.isPlaying = false;
+        this.onPlayStateChange?.(false);
+        this.updateMediaSessionPlaybackState('paused');
+        return;
+      }
     }
+
+    this.updateMediaSessionPlaybackState('playing');
+    this.updateMediaSessionPosition(true);
   }
 
   public pause(): void {
     this.isPlaying = false;
-    this.stopSynthTimers();
-    if (this.currentTrack?.sourceType === 'local' && this.audioEl) {
-      this.audioEl.pause();
-    }
+
+    this.internalTransition = true;
+    this.internalPause(this.directAudioEl);
+    this.internalPause(this.eqAudioEl);
+    this.internalTransition = false;
+
+    this.updateMediaSessionPlaybackState('paused');
+    this.updateMediaSessionPosition(true);
   }
 
   public seek(seconds: number): void {
     if (!this.currentTrack) return;
     const clamped = Math.max(0, Math.min(seconds, this.currentTrack.duration));
 
-    if (this.currentTrack.sourceType === 'local' && this.audioEl) {
-      this.audioEl.currentTime = clamped;
-      this.onTimeUpdate?.(clamped, this.currentTrack.duration);
-    } else {
-      this.synthElapsed = clamped;
-      this.synthStepIndex = Math.floor(clamped * 2);
-      this.onTimeUpdate?.(clamped, this.currentTrack.duration);
+    const active = this.getActiveAudioEl();
+    if (active) {
+      active.currentTime = clamped;
     }
+    this.onTimeUpdate?.(clamped, this.currentTrack.duration);
+    this.updateMediaSessionPosition(true);
   }
 
   public setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(1, vol));
-    if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(
-        this.muted ? 0 : this.volume,
-        this.ctx.currentTime,
-        0.02
-      );
+    if (this.directAudioEl) {
+      this.directAudioEl.volume = this.volume;
     }
-  }
-
-  public setMuted(muted: boolean): void {
-    this.muted = muted;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(
-        this.muted ? 0 : this.volume,
-        this.ctx.currentTime,
-        0.02
-      );
+      this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -236,167 +568,175 @@ export class AetherAudioEngine {
     if (filter && this.ctx) {
       filter.gain.setTargetAtTime(gainDb, this.ctx.currentTime, 0.03);
     }
+    const shouldUseEq = !isEqFlat(this.eqGains);
+    if (this.currentMediaUrl && shouldUseEq !== this.usingEqGraph) {
+      void this.switchAudioRoute(shouldUseEq);
+    }
   }
 
   public setAllEqGains(gains: number[]): void {
-    gains.forEach((g, idx) => this.setEqGain(idx, g));
-  }
-
-  public getFrequencyData(target: Uint8Array<ArrayBuffer>): boolean {
-    if (!this.analyser || !this.isPlaying) return false;
-    this.analyser.getByteFrequencyData(target);
-    // Check if analyser returned non-zero signal
-    for (let i = 0; i < target.length; i++) {
-      if (target[i] > 0) return true;
-    }
-    return false;
-  }
-
-  private startSynthLoop(): void {
-    this.stopSynthTimers();
-    const profile = this.currentTrack?.synthProfile;
-    if (!profile) return;
-
-    this.lastTickMs = performance.now();
-    const stepMs = (60 / profile.bpm / 2) * 1000; // Eighth-note pulse
-
-    // Trigger immediate opening note so user hears audio & sees FFT instantly
-    this.triggerSynthStep(profile, this.synthStepIndex++);
-
-    this.synthTimer = window.setInterval(() => {
-      if (!this.isPlaying || !this.currentTrack?.synthProfile) return;
-      this.triggerSynthStep(this.currentTrack.synthProfile, this.synthStepIndex++);
-    }, stepMs);
-
-    this.progressTimer = window.setInterval(() => {
-      if (!this.isPlaying || !this.currentTrack) return;
-      const now = performance.now();
-      const deltaSec = Math.min(0.5, (now - this.lastTickMs) / 1000);
-      this.lastTickMs = now;
-      this.synthElapsed += deltaSec;
-
-      if (this.synthElapsed >= this.currentTrack.duration) {
-        this.synthElapsed = this.currentTrack.duration;
-        this.onTimeUpdate?.(this.synthElapsed, this.currentTrack.duration);
-        this.isPlaying = false;
-        this.stopSynthTimers();
-        this.onEnded?.();
-        return;
+    gains.forEach((g, idx) => {
+      this.eqGains[idx] = g;
+      const filter = this.eqFilters[idx];
+      if (filter && this.ctx) {
+        filter.gain.setTargetAtTime(g, this.ctx.currentTime, 0.03);
       }
-
-      this.onTimeUpdate?.(this.synthElapsed, this.currentTrack.duration);
-    }, 100);
-  }
-
-  private triggerSynthStep(profile: SynthProfile, step: number): void {
-    if (!this.ctx || !this.eqFilters.length || this.ctx.state !== 'running') return;
-
-    const now = this.ctx.currentTime;
-    const stepDuration = 60 / profile.bpm / 2;
-    const chordIdx = Math.floor(step / 8) % profile.progression.length;
-    const chord = profile.progression[chordIdx];
-
-    // Pad chord on every 8th step (downbeat of bar)
-    if (step % 8 === 0) {
-      chord.forEach((semi, idx) => {
-        const osc = this.ctx!.createOscillator();
-        const filter = this.ctx!.createBiquadFilter();
-        const env = this.ctx!.createGain();
-
-        osc.type = idx === 0 ? 'triangle' : 'sine';
-        osc.frequency.setValueAtTime(midiToHz(profile.rootHz, semi), now);
-
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(
-          profile.timbre === 'prism' || profile.timbre === 'orbital' ? 1400 : 880,
-          now
-        );
-
-        const peak = idx === 0 ? 0.16 : 0.085;
-        env.gain.setValueAtTime(0.0001, now);
-        env.gain.linearRampToValueAtTime(peak, now + 0.45);
-        env.gain.exponentialRampToValueAtTime(0.0001, now + stepDuration * 7.6);
-
-        osc.connect(filter);
-        filter.connect(env);
-        env.connect(this.eqFilters[0]);
-
-        osc.start(now);
-        osc.stop(now + stepDuration * 7.8);
-      });
-    }
-
-    // Sub-bass pulse on steps 0 and 4
-    if (step % 4 === 0) {
-      const subOsc = this.ctx.createOscillator();
-      const subGain = this.ctx.createGain();
-      subOsc.type = 'sine';
-      subOsc.frequency.setValueAtTime(midiToHz(profile.rootHz * 0.5, chord[0]), now);
-
-      subGain.gain.setValueAtTime(0.0001, now);
-      subGain.gain.linearRampToValueAtTime(0.22, now + 0.04);
-      subGain.gain.exponentialRampToValueAtTime(0.0001, now + stepDuration * 3.4);
-
-      subOsc.connect(subGain);
-      subGain.connect(this.eqFilters[0]);
-      subOsc.start(now);
-      subOsc.stop(now + stepDuration * 3.5);
-    }
-
-    // Delicate arpeggio plucks
-    const arpPattern = [0, 2, 1, 3, 2, 3, 1, 2];
-    const shouldPluck =
-      profile.timbre === 'kinetic' || profile.timbre === 'titanium'
-        ? step % 1 === 0
-        : step % 2 === 0;
-
-    if (shouldPluck) {
-      const noteSemi =
-        chord[arpPattern[step % arpPattern.length] % chord.length] + 12;
-      const pluckOsc = this.ctx.createOscillator();
-      const pluckFilter = this.ctx.createBiquadFilter();
-      const pluckGain = this.ctx.createGain();
-
-      pluckOsc.type = profile.timbre === 'kinetic' ? 'sawtooth' : 'triangle';
-      pluckOsc.frequency.setValueAtTime(midiToHz(profile.rootHz, noteSemi), now);
-
-      pluckFilter.type = 'lowpass';
-      pluckFilter.frequency.setValueAtTime(2200, now);
-      pluckFilter.frequency.exponentialRampToValueAtTime(420, now + stepDuration * 1.4);
-
-      pluckGain.gain.setValueAtTime(0.0001, now);
-      pluckGain.gain.linearRampToValueAtTime(0.07, now + 0.015);
-      pluckGain.gain.exponentialRampToValueAtTime(0.0001, now + stepDuration * 1.6);
-
-      pluckOsc.connect(pluckFilter);
-      pluckFilter.connect(pluckGain);
-      pluckGain.connect(this.eqFilters[0]);
-
-      pluckOsc.start(now);
-      pluckOsc.stop(now + stepDuration * 1.7);
+    });
+    const shouldUseEq = !isEqFlat(this.eqGains);
+    if (this.currentMediaUrl && shouldUseEq !== this.usingEqGraph) {
+      void this.switchAudioRoute(shouldUseEq);
     }
   }
 
-  private updateMediaSession(track: Track): void {
+  private ensureMediaSessionHandlers(): void {
+    if (
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator) ||
+      this.mediaSessionHandlersAttached
+    ) {
+      return;
+    }
+
+    const ms = navigator.mediaSession;
+    const safeSetHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null
+    ) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Some browsers do not support all MediaSession actions
+      }
+    };
+
+    safeSetHandler('play', () => {
+      void this.play();
+      this.onPlayStateChange?.(true);
+    });
+    safeSetHandler('pause', () => {
+      this.pause();
+      this.onPlayStateChange?.(false);
+    });
+    safeSetHandler('previoustrack', () => {
+      this.onPrevTrack?.();
+    });
+    safeSetHandler('nexttrack', () => {
+      this.onNextTrack?.();
+    });
+    safeSetHandler('seekto', (details) => {
+      if (typeof details.seekTime === 'number') {
+        this.seek(details.seekTime);
+      }
+    });
+    safeSetHandler('seekbackward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      this.seek(Math.max(0, this.getCurrentTime() - offset));
+    });
+    safeSetHandler('seekforward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      this.seek(this.getCurrentTime() + offset);
+    });
+
+    this.mediaSessionHandlersAttached = true;
+  }
+
+  private updateMediaSession(track: Track | null): void {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     try {
+      if (!track) {
+        navigator.mediaSession.metadata = null;
+        return;
+      }
+      let artwork: MediaImage[] = [];
+      if (track.coverUrl) {
+        const resolvedCover =
+          typeof window !== 'undefined'
+            ? new URL(track.coverUrl, window.location.origin).href
+            : track.coverUrl;
+        artwork = [{ src: resolvedCover, sizes: '512x512', type: 'image/jpeg' }];
+      }
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title,
         artist: track.artist,
         album: track.album,
-        artwork: track.coverUrl
-          ? [{ src: track.coverUrl, sizes: '512x512', type: 'image/jpeg' }]
-          : [],
+        artwork,
       });
     } catch {
       // Ignore MediaMetadata errors in unsupported browsers
     }
   }
 
+  private updateMediaSessionPlaybackState(state: MediaSessionPlaybackState): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = state;
+    } catch {
+      // Ignore playbackState errors
+    }
+  }
+
+  private updateMediaSessionPosition(force: boolean): void {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (!this.currentTrack) return;
+
+    const nowMs = Date.now();
+    if (!force && nowMs - this.lastPositionSyncMs < 1000) return;
+    this.lastPositionSyncMs = nowMs;
+
+    const active = this.getActiveAudioEl();
+    const dur =
+      active && Number.isFinite(active.duration) && active.duration > 0
+        ? active.duration
+        : this.currentTrack.duration;
+    const pos = Math.max(0, Math.min(this.getCurrentTime(), dur));
+
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: 1,
+        position: pos,
+      });
+    } catch {
+      // Ignore setPositionState errors
+    }
+  }
+
   public dispose(): void {
-    this.stopSynthTimers();
+    this.disposed = true;
+    this.loadToken++;
+    this.isPlaying = false;
+
+    if (typeof document !== 'undefined' && this.visibilityListenerAttached) {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      this.visibilityListenerAttached = false;
+    }
+
+    this.internalTransition = true;
+    if (this.directAudioEl) {
+      this.directAudioEl.pause();
+      this.directAudioEl.removeAttribute('src');
+      this.directAudioEl = null;
+    }
+    if (this.eqAudioEl) {
+      this.eqAudioEl.pause();
+      this.eqAudioEl.removeAttribute('src');
+      this.eqAudioEl = null;
+    }
+    this.internalTransition = false;
+
+    this.mediaSource = null;
+    this.eqFilters = [];
+    this.masterGain = null;
+    this.currentMediaUrl = null;
+    this.usingEqGraph = false;
+    this.audioUnlocked = false;
+    this.mediaSessionHandlersAttached = false;
+
     this.objectUrls.forEach((url) => URL.revokeObjectURL(url));
     this.objectUrls.clear();
+
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;

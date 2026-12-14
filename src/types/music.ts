@@ -4,22 +4,6 @@ export type AppView = 'home' | 'search' | 'library' | 'player' | 'equalizer';
 
 export type LibraryFilter = 'all' | 'favorites' | 'local';
 
-export type SynthTimbre =
-  | 'monolith'
-  | 'titanium'
-  | 'prism'
-  | 'lunar'
-  | 'kinetic'
-  | 'orbital';
-
-export interface SynthProfile {
-  bpm: number;
-  rootHz: number;
-  intervals: number[];
-  progression: number[][];
-  timbre: SynthTimbre;
-}
-
 export interface Track {
   id: string;
   title: string;
@@ -29,9 +13,8 @@ export interface Track {
   year: number;
   duration: number;
   coverUrl: string | null;
-  sourceType: 'synth' | 'local';
+  sourceType: 'local';
   audioFormat: string;
-  synthProfile?: SynthProfile;
 }
 
 export interface Playlist {

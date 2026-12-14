@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Heart, Pause, Play, Plus } from 'lucide-react';
+import { Heart, Music, Pause, Play, Plus, Upload } from 'lucide-react';
 import type { Playlist, Track } from '../types/music';
 import { formatTime } from '../utils/playerLogic';
 import { TrackArtwork } from './TrackArtwork';
@@ -15,6 +15,7 @@ interface HomeViewProps {
   onTogglePlay: () => void;
   onToggleFavorite: (trackId: string) => void;
   onAddToPlaylist: (playlistId: string, trackId: string) => void;
+  onTriggerImport: () => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -28,6 +29,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onTogglePlay,
   onToggleFavorite,
   onAddToPlaylist,
+  onTriggerImport,
 }) => {
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<string | null>(null);
 
@@ -41,77 +43,111 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </h1>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
-          {recentTracks.map((track) => {
-            const isCurrent = track.id === currentTrackId;
-            return (
-              <button
-                key={track.id}
-                type="button"
-                onClick={() => {
-                  if (isCurrent) {
-                    onTogglePlay();
-                  } else {
-                    onSelectTrack(track.id);
-                  }
-                }}
-                aria-label={
-                  isCurrent && isPlaying
-                    ? `Pause ${track.title}`
-                    : `Play ${track.title} by ${track.artist}`
+        {recentTracks.length === 0 ? (
+          <div className="mt-4 flex flex-col items-start justify-between gap-4 rounded-2xl border border-white/[0.08] bg-[#0E1016]/70 p-5 sm:flex-row sm:items-center sm:p-6 backdrop-blur-xl">
+            <div className="flex items-center gap-3.5">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-[#38BDF8]">
+                <Music className="h-5 w-5" aria-hidden="true" />
+              </span>
+              <div>
+                <p className="text-sm font-medium text-slate-100">
+                  No music imported yet
+                </p>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Import MP3, WAV, FLAC, or M4A audio files for offline playback.
+                </p>
+              </div>
+            </div>
+
+            <label
+              htmlFor="aether-audio-file-input"
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onTriggerImport();
                 }
-                className={`group flex min-h-[64px] items-center gap-3 overflow-hidden rounded-xl border text-left transition-colors backdrop-blur-xl focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
-                  isCurrent
-                    ? 'border-[#38BDF8]/40 bg-[#38BDF8]/[0.14]'
-                    : 'border-white/[0.08] bg-[#0E1016]/70 hover:bg-white/[0.1]'
-                }`}
-              >
-                <div className="h-16 w-16 shrink-0 overflow-hidden bg-[#111319]">
-                  {track.coverUrl ? (
-                    <img
-                      src={track.coverUrl}
-                      alt={`${track.title} cover`}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center bg-[#151822]">
-                      <Play className="h-4 w-4 text-[#38BDF8]" aria-hidden="true" />
-                    </div>
-                  )}
-                </div>
-
-                <div className="min-w-0 flex-1 pr-2">
-                  <p
-                    className={`truncate text-sm font-medium ${
-                      isCurrent ? 'text-[#38BDF8]' : 'text-slate-100'
-                    }`}
-                  >
-                    {track.title}
-                  </p>
-                  <p className="truncate text-xs text-slate-400">
-                    {track.artist}
-                  </p>
-                </div>
-
-                <span
-                  aria-hidden="true"
-                  className={`mr-3 hidden h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#38BDF8] text-[#090A0D] transition-opacity sm:flex ${
+              }}
+              className="inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-lg bg-[#38BDF8] px-4 py-2 text-xs font-semibold text-[#090A0D] transition-colors hover:bg-[#7DD3FC] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#38BDF8]"
+            >
+              <Upload className="h-4 w-4" aria-hidden="true" />
+              <span>Import Audio</span>
+            </label>
+          </div>
+        ) : (
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-3">
+            {recentTracks.map((track) => {
+              const isCurrent = track.id === currentTrackId;
+              return (
+                <button
+                  key={track.id}
+                  type="button"
+                  onClick={() => {
+                    if (isCurrent) {
+                      onTogglePlay();
+                    } else {
+                      onSelectTrack(track.id);
+                    }
+                  }}
+                  aria-label={
                     isCurrent && isPlaying
-                      ? 'opacity-100'
-                      : 'opacity-0 group-hover:opacity-100'
+                      ? `Pause ${track.title}`
+                      : `Play ${track.title} by ${track.artist}`
+                  }
+                  className={`group flex min-h-[64px] items-center gap-3 overflow-hidden rounded-xl border text-left transition-colors backdrop-blur-xl focus-visible:outline-2 focus-visible:outline-[#38BDF8] ${
+                    isCurrent
+                      ? 'border-[#38BDF8]/40 bg-[#38BDF8]/[0.14]'
+                      : 'border-white/[0.08] bg-[#0E1016]/70 hover:bg-white/[0.1]'
                   }`}
                 >
-                  {isCurrent && isPlaying ? (
-                    <Pause className="h-3.5 w-3.5 fill-current" />
-                  ) : (
-                    <Play className="h-3.5 w-3.5 translate-x-0.5 fill-current" />
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <div className="h-16 w-16 shrink-0 overflow-hidden bg-[#111319]">
+                    {track.coverUrl ? (
+                      <img
+                        src={track.coverUrl}
+                        alt={`${track.title} cover`}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center bg-[#151822]">
+                        <Play className="h-4 w-4 text-[#38BDF8]" aria-hidden="true" />
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 flex-1 pr-2">
+                    <p
+                      className={`truncate text-sm font-medium ${
+                        isCurrent ? 'text-[#38BDF8]' : 'text-slate-100'
+                      }`}
+                    >
+                      {track.title}
+                    </p>
+                    <p className="truncate text-xs text-slate-400">
+                      {track.artist}
+                    </p>
+                  </div>
+
+                  <span
+                    aria-hidden="true"
+                    className={`mr-3 hidden h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#38BDF8] text-[#090A0D] transition-opacity sm:flex ${
+                      isCurrent && isPlaying
+                        ? 'opacity-100'
+                        : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                  >
+                    {isCurrent && isPlaying ? (
+                      <Pause className="h-3.5 w-3.5 fill-current" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5 translate-x-0.5 fill-current" />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* New Music: List */}
@@ -125,16 +161,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
               New Music
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              Latest spatial releases and imported tracks
+              Imported audio stored offline on this device
             </p>
           </div>
           <span className="text-xs text-slate-400 whitespace-nowrap shrink-0">
-            {newMusicTracks.length} releases
+            {newMusicTracks.length}{' '}
+            {newMusicTracks.length === 1 ? 'track' : 'tracks'}
           </span>
         </div>
 
         <div className="mt-4 divide-y divide-white/[0.06]">
-          {newMusicTracks.map((track, index) => {
+          {newMusicTracks.length === 0 ? (
+            <div className="py-10 text-center">
+              <p className="text-sm font-medium text-slate-300">
+                Your track list is empty
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                Imported tracks will appear here and persist offline.
+              </p>
+            </div>
+          ) : (
+            newMusicTracks.map((track, index) => {
             const isCurrent = track.id === currentTrackId;
             const isFav = favoriteIds.has(track.id);
             const showMenu = playlistMenuTrackId === track.id;
@@ -241,7 +288,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </div>
               </div>
             );
-          })}
+          })
+          )}
         </div>
       </section>
     </div>
